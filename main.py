@@ -1,24 +1,23 @@
 import argparse
 import valkey
 import numpy as np
+import progressbar
 from valkey.commands.search.field import VectorField
 from valkey.commands.search.indexDefinition import IndexDefinition, IndexType
 from valkey.commands.search.query import Query
 
 
 def run_test(num_docs, dimensions):
-    # Connect to Valkey
     r = valkey.Valkey(host="localhost", port=6379, decode_responses=False)
     index_name = "idx"
 
-    # 1. Drop the index if it exists
+    # 1. Drop index if exists
     try:
         r.ft(index_name).dropindex(delete_documents=True)
-        print(f"Existing index '{index_name}' dropped.")
     except valkey.exceptions.ResponseError:
-        print(f"No existing index '{index_name}' found. Starting fresh.")
+        pass
 
-    # 2. Create the Index
+    # 2. Create Index
     schema = (
         VectorField(
             "vector",
@@ -29,38 +28,41 @@ def run_test(num_docs, dimensions):
     r.ft(index_name).create_index(
         schema, definition=IndexDefinition(prefix=["doc:"], index_type=IndexType.HASH)
     )
-    print(f"Index created with {dimensions} dimensions.")
 
-    # 3. Fill documents
-    print(f"Inserting {num_docs} documents...")
-    pipeline = r.pipeline()
-    for i in range(num_docs):
-        # Generate random vector
-        vec = np.random.rand(dimensions).astype(np.float32).tobytes()
-        pipeline.hset(f"doc:{i}", mapping={"vector": vec})
+    # 3. Batch Inserts with progressbar
+    batch_size = 100
+    print(f"Loading {num_docs} vectors ({dimensions}d)...")
 
-        # Execute in batches of 1000 for efficiency
-        if i % 1000 == 0:
-            pipeline.execute()
-    pipeline.execute()
-    print("Insertion complete.")
+    # Initialize the progress bar
+    bar = progressbar.ProgressBar(max_value=num_docs)
 
-    # 4. Test Search
+    for i in range(0, num_docs, batch_size):
+        pipeline = r.pipeline()
+        end = min(i + batch_size, num_docs)
+
+        for j in range(i, end):
+            vec = np.random.rand(dimensions).astype(np.float32).tobytes()
+            pipeline.hset(f"doc:{j}", mapping={"vector": vec})
+
+        pipeline.execute()
+        bar.update(end)
+
+    bar.finish()
+
+    # 4. Verification Search
     query_vec = np.random.rand(dimensions).astype(np.float32).tobytes()
     q = Query("*=>[KNN 5 @vector $vec]").dialect(2)
-
-    # Pass params into the search method to avoid AttributeError
     results = r.ft(index_name).search(q, query_params={"vec": query_vec})
 
-    print(f"Search found {results.total} total matches. Top 5 results:")
-    for doc in results.docs:
-        print(f" - {doc.id}")
+    print(f"\nDone. Found {results.total} matches.")
+    if results.docs:
+        print(f"Nearest ID: {results.docs[0].id}")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Valkey Vector Search Load Test")
-    parser.add_argument("num_docs", type=int, help="Number of documents to insert")
-    parser.add_argument("dimensions", type=int, help="Dimensions of the vectors")
+    parser = argparse.ArgumentParser(description="Valkey Vector Search Script")
+    parser.add_argument("--num-docs", type=int, default=1000, help="Number of docs")
+    parser.add_argument("--dimensions", type=int, default=512, help="Vector dimensions")
 
     args = parser.parse_args()
     run_test(args.num_docs, args.dimensions)
